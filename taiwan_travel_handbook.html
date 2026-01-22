@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>18歲後的100件事｜台灣旅遊手冊</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/animate.css/4.1.1/animate.min.css" rel="stylesheet">
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, query, deleteDoc, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+
+        // Firebase 初始配置
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'travel-handbook-pro-v8';
+
+        const allCities = ["臺北", "新北", "桃園", "臺中", "臺南", "高雄", "基隆", "新竹", "嘉義", "苗栗", "彰化", "南投", "雲林", "屏東", "宜蘭", "花蓮", "臺東", "澎湖", "金門", "馬祖"];
+
+        window.state = {
+            spots: [],
+            plans: [],
+            records: [],
+            filterCity: '全部',
+            user: null,
+            currentViewSpotId: null,
+            editingRecordId: null
+        };
+
+        const getPath = (coll, docId = null) => {
+            const collRef = collection(db, 'artifacts', appId, 'public', 'data', coll);
+            return docId ? doc(db, 'artifacts', appId, 'public', 'data', coll, docId) : collRef;
+        };
+
+        async function initAuth() {
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (e) { console.error("認證錯誤:", e); }
+        }
+
+        onAuthStateChanged(auth, (user) => {
+            window.state.user = user;
+            if (user) {
+                onSnapshot(getPath('spots'), (snap) => {
+                    window.state.spots = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    renderStats();
+                    renderSpots();
+                    renderPlans(); 
+                }, (err) => console.error("讀取景點失敗:", err));
+
+                onSnapshot(getPath('plans'), (snap) => {
+                    window.state.plans = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    renderPlans();
+                }, (err) => console.error("讀取行程失敗:", err));
+
+                onSnapshot(getPath('records'), (snap) => {
+                    window.state.records = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    renderRecords();
+                }, (err) => console.error("讀取手札失敗:", err));
+            }
+        });
+
+        window.renderStats = () => {
+            const visitedCount = window.state.spots.filter(s => s.visited && !s.hidden).length;
+            const activeSpots = window.state.spots.filter(s => !s.hidden);
+            const unvisitedCount = activeSpots.length - visitedCount;
+            const visitedStatEl = document.getElementById('visitedStat');
+            const unvisitedStatEl = document.getElementById('unvisitedStat');
+            const progressBarEl = document.getElementById('progressBar');
+            if(visitedStatEl) visitedStatEl.innerText = visitedCount;
+            if(unvisitedStatEl) unvisitedStatEl.innerText = unvisitedCount;
+            if(progressBarEl) {
+                const progress = activeSpots.length ? (visitedCount / activeSpots.length) * 100 : 0;
+                progressBarEl.style.width = `${progress}%`;
+            }
+        };
+
+        window.renderSpots = () => {
+            const grid = document.getElementById('spotGrid');
+            if(!grid) return;
+            
+            const filtered = window.state.spots.filter(s => {
+                if (s.hidden === true) return false;
+                const cityMatch = window.state.filterCity === '全部' || (s.addr && s.addr.includes(window.state.filterCity));
+                return cityMatch;
+            });
+
+            grid.innerHTML = filtered.map(s => `
+                <div class="bg-white rounded-2xl overflow-hidden border border-stone-100 shadow-sm cursor-pointer group hover:shadow-md transition-all relative ${s.visited ? 'opacity-90' : ''}" onclick="openSpotDetail('${s.id}')">
+                    ${s.visited ? `
+                        <div class="absolute top-2 right-2 z-10 bg-orange-600 text-white text-[9px] font-bold px-2 py-1 rounded-full shadow-sm animate__animated animate__bounceIn">
+                            已去過
+                        </div>
+                    ` : ''}
+                    <div class="h-44 bg-stone-50 bg-cover bg-center flex items-center justify-center relative" style="background-image: url(${s.img || ''})">
+                        ${!s.img ? '<div class="text-stone-300 text-[10px] font-bold">點擊上傳照片</div>' : ''}
+                    </div>
+                    <div class="p-5">
+                        <h3 class="font-bold text-base text-stone-800 truncate">${s.name}</h3>
+                        <p class="text-[11px] text-stone-400 truncate mt-2">📍 ${s.addr || ''}</p>
+                        <div class="mt-4 flex justify-end">
+                            <span class="text-[10px] font-bold ${s.visited ? 'text-stone-300' : 'text-orange-600'}">
+                                ${s.visited ? '✓ 成就達成' : '詳細資訊'}
+                            </span>
+                        </div>
+                    </div>
+                </div>
+            `).join('');
+            if (filtered.length === 0) grid.innerHTML = `<div class="col-span-full py-20 text-center text-stone-300 text-xs italic">此區域尚無地點</div>`;
+        };
+
+        window.toggleVisited = async (id) => {
+            const s = window.state.spots.find(x => x.id === id);
+            if(!s || !window.state.user) return;
+            try {
+                await updateDoc(getPath('spots', id), { visited: !s.visited });
+                showToast(s.visited ? "已設為未去過" : "太棒了！成就達成");
+            } catch (e) { showToast("更新失敗", "error"); }
+        };
+
+        window.openSpotDetail = (id) => {
+            const s = window.state.spots.find(x => x.id === id);
+            if(!s) return;
+            window.state.currentViewSpotId = id;
+            document.getElementById('detailName').innerText = s.name;
+            document.getElementById('detailAddrText').innerText = s.addr;
+            document.getElementById('detailDesc').innerText = s.desc || "無備註";
+            document.getElementById('detailMapBtn').href = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(s.name + ' ' + s.addr)}`;
+            const visitBtn = document.getElementById('detailVisitBtn');
+            visitBtn.innerText = s.visited ? "標記為未去過" : "✓ 我去過了";
+            visitBtn.className = `flex-1 py-4 rounded-2xl text-xs font-bold transition-colors ${s.visited ? 'bg-stone-100 text-stone-400' : 'bg-orange-600 text-white'}`;
+            const imgDiv = document.getElementById('detailImg');
+            const placeholder = document.getElementById('detailImgPlaceholder');
+            if (s.img) {
+                imgDiv.style.backgroundImage = `url(${s.img})`;
+                placeholder.classList.add('hidden');
+            } else {
+                imgDiv.style.backgroundImage = 'none';
+                placeholder.classList.remove('hidden');
+            }
+            openModal('detailModal');
+        };
+
+        window.renderPlans = () => {
+            const list = document.getElementById('planList');
+            if(!list) return;
+            const sortedPlans = [...window.state.plans].sort((a, b) => new Date(a.date) - new Date(b.date));
+            list.innerHTML = sortedPlans.map(p => `
+                <div class="bg-white rounded-2xl p-6 border border-stone-100 shadow-sm relative">
+                    <button onclick="deletePlan('${p.id}')" class="absolute top-4 right-4 text-stone-200 hover:text-red-400 transition-colors">✕</button>
+                    <div class="flex items-center gap-3 mb-4">
+                        <span class="text-[10px] font-black text-white bg-stone-800 px-3 py-1 rounded-full">${p.date}</span>
+                        ${p.pdf ? `<button onclick="downloadFile('${p.pdf}', '行程文件_${p.date}.pdf')" class="text-[10px] text-blue-500 font-bold underline">📄 行程 PDF</button>` : ''}
+                    </div>
+                    <div class="space-y-3">
+                        ${(p.spotIds || []).map(id => {
+                            const s = window.state.spots.find(x => x.id === id);
+                            return s ? `
+                                <div onclick="openSpotDetail('${s.id}')" class="group flex items-center justify-between p-2.5 rounded-xl hover:bg-stone-50 transition-colors cursor-pointer border border-transparent hover:border-stone-100">
+                                    <div class="flex items-center gap-3">
+                                        <span class="w-1.5 h-1.5 rounded-full ${s.visited ? 'bg-orange-400' : 'bg-stone-300'}"></span>
+                                        <span class="text-xs font-bold text-stone-600 group-hover:text-stone-900">${s.name}</span>
+                                    </div>
+                                    <span class="text-[10px] text-stone-300 group-hover:text-stone-400">查看資訊 ❯</span>
+                                </div>
+                            ` : '';
+                        }).join('')}
+                    </div>
+                </div>
+            `).join('') || '<p class="text-center text-stone-300 text-xs py-10">尚無行程，點擊下方按鈕規劃一個吧！</p>';
+        };
+
+        window.openPlanAddModal = () => {
+            const inner = document.getElementById('planModalInner');
+            inner.innerHTML = `
+                <h2 class="text-xl font-bold mb-6">建立新行程</h2>
+                <div class="space-y-5">
+                    <div>
+                        <label class="text-[10px] font-bold text-stone-400 mb-2 block uppercase">選擇日期</label>
+                        <input type="date" id="planDate" class="w-full p-4 bg-stone-50 rounded-xl text-sm outline-none border border-stone-100">
+                    </div>
+                    <div>
+                        <label class="text-[10px] font-bold text-stone-400 mb-2 block uppercase">選擇地點</label>
+                        <div class="max-h-48 overflow-y-auto space-y-2 p-3 bg-stone-50 rounded-xl border border-stone-100">
+                            ${window.state.spots.filter(s => !s.hidden).map(s => `
+                                <label class="flex items-center gap-3 p-2.5 bg-white rounded-lg border border-stone-100 cursor-pointer hover:border-stone-300 transition-colors">
+                                    <input type="checkbox" name="planSpots" value="${s.id}" class="w-4 h-4">
+                                    <span class="text-xs font-medium">${s.name}</span>
+                                </label>
+                            `).join('') || '<p class="text-[10px] text-stone-400 p-2">請先加入地點</p>'}
+                        </div>
+                    </div>
+                    <div>
+                        <label class="text-[10px] font-bold text-stone-400 mb-2 block uppercase">上傳行程文件 (PDF)</label>
+                        <input type="file" id="planPdfInput" accept="application/pdf" class="text-xs text-stone-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-xs file:font-semibold file:bg-stone-100 file:text-stone-700 hover:file:bg-stone-200">
+                    </div>
+                    <button onclick="submitNewPlan()" id="planSubmitBtn" class="w-full py-4 bg-stone-900 text-white rounded-xl text-sm font-bold shadow-xl">儲存行程</button>
+                </div>
+            `;
+            openModal('addPlanModal');
+        };
+
+        window.submitNewPlan = async () => {
+            const date = document.getElementById('planDate').value;
+            const selected = Array.from(document.querySelectorAll('input[name="planSpots"]:checked')).map(i => i.value);
+            const pdfFile = document.getElementById('planPdfInput').files[0];
+            if(!date || !selected.length) return showToast("請選擇日期與地點", "error");
+            let pdfBase64 = null;
+            if (pdfFile) {
+                pdfBase64 = await new Promise(resolve => {
+                    const reader = new FileReader();
+                    reader.onload = e => resolve(e.target.result);
+                    reader.readAsDataURL(pdfFile);
+                });
+            }
+            try {
+                const id = "plan_" + Date.now();
+                await setDoc(getPath('plans', id), { date, spotIds: selected, pdf: pdfBase64, createdAt: new Date().toISOString() });
+                closeModal(); showToast("行程已建立");
+            } catch (e) { showToast("儲存失敗", "error"); }
+        };
+
+        window.renderRecords = () => {
+            const list = document.getElementById('recordList');
+            if(!list) return;
+            const sortedRecords = [...window.state.records].sort((a, b) => new Date(b.date) - new Date(a.date));
+            list.innerHTML = sortedRecords.map(r => {
+                const s = window.state.spots.find(spot => spot.id === r.spotId);
+                return `
+                    <div class="bg-white rounded-2xl p-5 border border-stone-100 shadow-sm relative group cursor-pointer" onclick="openRecordAddModal('${r.id}')">
+                        <button onclick="event.stopPropagation(); deleteRecord('${r.id}')" class="absolute top-3 right-3 text-stone-200 hover:text-red-400 transition-colors">✕</button>
+                        <div class="flex items-center gap-2 mb-2">
+                            <span class="text-xs font-bold text-stone-800">📍 ${s ? s.name : '未知地點'}</span>
+                        </div>
+                        <p class="text-[9px] text-stone-300 font-black uppercase tracking-widest">${r.date}</p>
+                        <p class="text-xs text-stone-500 mt-3 leading-relaxed line-clamp-3">${r.content}</p>
+                        ${r.images && r.images.length ? `
+                            <div class="grid grid-cols-3 gap-2 mt-4">
+                                ${r.images.map(img => `<div class="h-16 rounded-lg bg-cover bg-center" style="background-image: url(${img})"></div>`).join('')}
+                            </div>
+                        ` : ''}
+                    </div>
+                `;
+            }).join('') || '<p class="text-center text-stone-300 text-xs py-10">還沒有紀錄任何旅行回憶...</p>';
+        };
+
+        window.openRecordAddModal = (recordId = null) => {
+            const record = recordId ? window.state.records.find(r => r.id === recordId) : null;
+            window.state.editingRecordId = recordId;
+            const inner = document.getElementById('recordModalInner');
+            inner.innerHTML = `
+                <h2 class="text-xl font-bold mb-6">${record ? '編輯手札' : '撰寫新回憶'}</h2>
+                <div class="space-y-4">
+                    <select id="recordSpotId" class="w-full p-3 bg-stone-50 rounded-xl text-sm outline-none border border-stone-100">
+                        <option value="">選擇地點...</option>
+                        ${window.state.spots.filter(s => !s.hidden).map(s => `<option value="${s.id}" ${record?.spotId === s.id ? 'selected' : ''}>${s.name}</option>`).join('')}
+                    </select>
+                    <input type="date" id="recordDate" class="w-full p-3 bg-stone-50 rounded-xl text-sm outline-none border border-stone-100" value="${record ? record.date : new Date().toISOString().split('T')[0]}">
+                    <textarea id="recordContent" placeholder="記錄當下的感受..." class="w-full p-4 bg-stone-50 rounded-xl h-40 text-sm outline-none resize-none border border-stone-100">${record ? record.content : ''}</textarea>
+                    <div class="bg-stone-50 p-4 rounded-xl border border-stone-100">
+                        <label class="text-[10px] font-bold text-stone-400 mb-2 block uppercase">回憶照片 (多張)</label>
+                        <input type="file" id="recordImgsInput" multiple accept="image/*" class="text-xs text-stone-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-xs file:font-semibold file:bg-white file:text-stone-700">
+                        <div id="recordImgPreview" class="flex flex-wrap gap-2 mt-3"></div>
+                    </div>
+                    <button onclick="submitNewRecord()" class="w-full py-4 bg-orange-700 text-white rounded-xl text-sm font-bold shadow-lg">儲存手札</button>
+                </div>
+            `;
+            openModal('recordModal');
+        };
+
+        window.submitNewRecord = async () => {
+            const spotId = document.getElementById('recordSpotId').value;
+            const content = document.getElementById('recordContent').value.trim();
+            const date = document.getElementById('recordDate').value;
+            const imgFiles = document.getElementById('recordImgsInput').files;
+            if(!spotId || !content) return showToast("地點與內容不能為空", "error");
+            let base64Imgs = [];
+            if (imgFiles && imgFiles.length) {
+                base64Imgs = await Promise.all(Array.from(imgFiles).map(file => {
+                    return new Promise(resolve => {
+                        const reader = new FileReader();
+                        reader.onload = e => resolve(e.target.result);
+                        reader.readAsDataURL(file);
+                    });
+                }));
+            } else if (window.state.editingRecordId) {
+                const old = window.state.records.find(r => r.id === window.state.editingRecordId);
+                base64Imgs = old.images || [];
+            }
+            try {
+                const id = window.state.editingRecordId || ("record_" + Date.now());
+                await setDoc(getPath('records', id), { spotId, date, content, images: base64Imgs, createdAt: new Date().toISOString() });
+                closeModal(); showToast("回憶已收藏");
+            } catch (e) { showToast("儲存失敗", "error"); }
+        };
+
+        window.downloadFile = (base64, name) => {
+            const link = document.createElement('a');
+            link.href = base64;
+            link.download = name;
+            link.click();
+        };
+
+        window.autoSearch = async function() {
+            const name = document.getElementById('inputName').value.trim();
+            const btn = document.getElementById('searchBtn');
+            const searchOverlay = document.getElementById('searchOverlay');
+            if (!name) return showToast("請先輸入店名再搜尋", "error");
+            btn.disabled = true;
+            btn.innerHTML = "⏳ 查找中...";
+            searchOverlay.classList.remove('hidden');
+            const apiKey = ""; 
+            try {
+                const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        contents: [{ parts: [{ text: `尋找台灣地點「${name}」資訊。` }] }],
+                        systemInstruction: { parts: [{ text: `僅回傳一個 JSON: {"address": "完整地址", "hours": "營業時間", "description": "簡短介紹"}。` }] },
+                        tools: [{ "google_search": {} }]
+                    })
+                });
+                const data = await response.json();
+                const jsonMatch = (data.candidates?.[0]?.content?.parts?.[0]?.text || "").match(/\{[\s\S]*\}/);
+                if (jsonMatch) {
+                    const res = JSON.parse(jsonMatch[0]);
+                    document.getElementById('inputAddress').value = (res.address || "").replace(/台/g, '臺');
+                    document.getElementById('inputDesc').value = `${res.description || ''}\n營業時間：${res.hours || ''}`;
+                    showToast("資訊已自動帶入");
+                }
+            } catch (e) { showToast("AI 搜尋失敗", "error"); } finally {
+                btn.disabled = false; btn.innerHTML = "🔍 AI 查找"; searchOverlay.classList.add('hidden');
+            }
+        };
+
+        window.submitNewSpot = async function() {
+            const name = document.getElementById('inputName').value.trim();
+            const addr = document.getElementById('inputAddress').value.trim();
+            const desc = document.getElementById('inputDesc').value.trim();
+            if(!name || !addr) return showToast("店名與地址為必填", "error");
+            try {
+                const id = "spot_" + Date.now();
+                await setDoc(getPath('spots', id), { name, addr: addr.replace(/台/g, '臺'), desc, img: '', visited: false, hidden: false, createdAt: new Date().toISOString() });
+                closeModal(); showToast("地點已加入");
+            } catch (e) { showToast("儲存失敗", "error"); }
+        };
+
+        window.triggerImageUpload = () => {
+            const input = document.getElementById('imageInput');
+            if(input) input.click();
+        };
+
+        window.handleImageUpload = async (e) => {
+            const file = e.target.files[0];
+            if (!file || !window.state.currentViewSpotId) return;
+            const reader = new FileReader();
+            reader.onload = async (ev) => {
+                const base64 = ev.target.result;
+                try {
+                    await updateDoc(getPath('spots', window.state.currentViewSpotId), { img: base64 });
+                    document.getElementById('detailImg').style.backgroundImage = `url(${base64})`;
+                    document.getElementById('detailImgPlaceholder').classList.add('hidden');
+                    showToast("圖片上傳成功");
+                } catch (err) { showToast("圖片上傳失敗", "error"); }
+            };
+            reader.readAsDataURL(file);
+        };
+
+        window.deletePlan = async (id) => { 
+            if(confirm("確定要刪除此行程嗎？")) {
+                try {
+                    await deleteDoc(getPath('plans', id));
+                    showToast("行程已移除");
+                } catch (e) { showToast("刪除失敗", "error"); }
+            }
+        };
+
+        window.deleteRecord = async (id) => { 
+            if(confirm("確定要刪除這篇手札嗎？")) {
+                try {
+                    await deleteDoc(getPath('records', id));
+                    showToast("手札已移除");
+                } catch (e) { showToast("刪除失敗", "error"); }
+            }
+        };
+
+        window.setSpotFilter = (city, el) => {
+            window.state.filterCity = city;
+            document.querySelectorAll('.city-tag').forEach(t => t.classList.remove('active'));
+            if(el) el.classList.add('active');
+            renderSpots();
+        };
+
+        window.toggleMoreCities = () => {
+            const container = document.getElementById('moreCitiesWrapper');
+            const btn = document.getElementById('toggleCitiesBtn');
+            const isHidden = container.classList.toggle('hidden');
+            btn.innerText = isHidden ? "更多縣市 ▾" : "收合選項 ▴";
+        };
+
+        window.setupCities = () => {
+            const container = document.getElementById('moreCitiesContainer');
+            if(!container) return;
+            const extra = allCities.filter(c => !["臺北", "臺中", "臺南", "高雄"].includes(c));
+            container.innerHTML = extra.map(c => `<div class="city-tag" onclick="setSpotFilter('${c}', this)">${c}</div>`).join('');
+        };
+
+        window.showToast = (m, t="success") => { 
+            const e = document.getElementById('toast'); 
+            if(!e) return;
+            e.innerText = m; e.className = `toast ${t==='error'?'bg-red-500':'bg-stone-900'}`; 
+            e.classList.remove('hidden'); setTimeout(() => e.classList.add('hidden'), 3000);
+        };
+
+        window.toggleNav = () => {
+            const nav = document.getElementById('navContent');
+            if(nav) nav.classList.toggle('active');
+        };
+
+        window.closeModal = () => document.querySelectorAll('.modal').forEach(m => m.style.display = 'none');
+        window.openModal = (id) => {
+            document.querySelectorAll('.modal').forEach(m => m.style.display = 'none');
+            const modal = document.getElementById(id);
+            if(modal) modal.style.display = 'block';
+        };
+
+        window.switchView = (v) => {
+            document.querySelectorAll('.view-section').forEach(s => s.classList.remove('active'));
+            const view = document.getElementById(v);
+            if(view) view.classList.add('active');
+        };
+
+        window.onload = () => { initAuth(); setupCities(); };
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@700&family=Noto+Sans+TC:wght@400;500;700&display=swap');
+        :root { --primary: #1c1917; --bg: #fdfaf7; }
+        body { font-family: 'Noto Sans TC', sans-serif; background-color: var(--bg); color: #4a3f35; -webkit-tap-highlight-color: transparent; }
+        .handbook-title { font-family: 'Noto Serif TC', serif; }
+        .view-section { display: none; }
+        .view-section.active { display: block; }
+        .modal { display: none; position: fixed; z-index: 1002; inset: 0; background: rgba(0,0,0,0.4); backdrop-filter: blur(8px); padding: 20px; overflow-y: auto; }
+        .modal-content { background: white; margin: 2vh auto; width: 100%; max-width: 440px; border-radius: 32px; box-shadow: 0 30px 60px rgba(0,0,0,0.1); overflow: hidden; position: relative; border: 1px solid #efe8df; }
+        .city-tag { padding: 8px 18px; border-radius: 99px; background: white; border: 1px solid #efe8df; cursor: pointer; font-size: 11px; white-space: nowrap; transition: all 0.2s; font-weight: bold; }
+        .city-tag.active { background: var(--primary); color: white; border-color: var(--primary); }
+        .nav-menu { position: fixed; top: 1.5rem; right: 1.5rem; z-index: 1001; }
+        .nav-toggle { width: 44px; height: 44px; background: white; border-radius: 14px; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 4px; border: 1px solid #efe8df; cursor: pointer; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }
+        .nav-toggle span { width: 18px; height: 2px; background: #8b5e3c; }
+        .nav-content { position: absolute; top: 55px; right: 0; background: white; border-radius: 18px; width: 160px; box-shadow: 0 10px 30px rgba(0,0,0,0.08); border: 1px solid #efe8df; display: none; overflow: hidden; }
+        .nav-content.active { display: block; }
+        .nav-item { padding: 16px 20px; font-size: 13px; font-weight: bold; border-bottom: 1px solid #f9f8f6; cursor: pointer; }
+        .nav-item:hover { background: #fdfaf7; color: #8b5e3c; }
+        .toast { position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%); z-index: 2000; padding: 12px 28px; border-radius: 18px; color: white; font-weight: bold; font-size: 12px; }
+        .search-loading-overlay { position: absolute; inset: 0; background: rgba(255,255,255,0.9); display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 10; }
+        .stats-panel { background: white; border: 1px solid #efe8df; border-radius: 24px; padding: 16px 24px; margin-bottom: 30px; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+        .stat-item { flex: 1; text-align: center; }
+        .stat-value { font-size: 20px; font-weight: 800; color: #1c1917; }
+        .stat-label { font-size: 9px; font-weight: bold; color: #a8a29e; text-transform: uppercase; margin-top: 2px; letter-spacing: 0.05em; }
+        .progress-container { flex: 2; height: 6px; background: #f5f5f4; border-radius: 99px; overflow: hidden; }
+        .progress-bar { height: 100%; background: #c2410c; border-radius: 99px; transition: width 0.5s ease; }
+    </style>
+</head>
+<body class="pb-24">
+    <div id="toast" class="toast hidden"></div>
+    <div class="nav-menu">
+        <button onclick="toggleNav()" class="nav-toggle"><span></span><span></span><span></span></button>
+        <div id="navContent" class="nav-content">
+            <div class="nav-item" onclick="switchView('spotsView'); toggleNav()">📍 私藏小店</div>
+            <div class="nav-item" onclick="switchView('plansView'); toggleNav()">📅 行程規劃</div>
+            <div class="nav-item" onclick="switchView('recordsView'); toggleNav()">📓 旅行手札</div>
+        </div>
+    </div>
+    <div id="spotsView" class="view-section active max-w-4xl mx-auto p-6 pt-20">
+        <div class="text-center mb-10">
+            <h1 class="handbook-title text-3xl font-bold mb-3">18歲後的 <span class="text-orange-700">100</span> 件事</h1>
+            <p class="text-stone-400 text-[10px] tracking-widest uppercase mb-8">My Travel Handbook</p>
+            <div class="stats-panel max-w-lg mx-auto mb-10">
+                <div class="stat-item"><div id="visitedStat" class="stat-value">0</div><div class="stat-label">已去過</div></div>
+                <div class="progress-container"><div id="progressBar" class="progress-bar" style="width: 0%"></div></div>
+                <div class="stat-item"><div id="unvisitedStat" class="stat-value">0</div><div class="stat-label">未去過</div></div>
+            </div>
+            <div class="flex flex-col items-center gap-3">
+                <div class="flex flex-wrap justify-center gap-2 mb-2">
+                    <div class="city-tag active" onclick="setSpotFilter('全部', this)">全部</div>
+                    <div class="city-tag" onclick="setSpotFilter('臺北', this)">臺北</div>
+                    <div class="city-tag" onclick="setSpotFilter('臺中', this)">臺中</div>
+                    <div class="city-tag" onclick="setSpotFilter('臺南', this)">臺南</div>
+                    <div class="city-tag" onclick="setSpotFilter('高雄', this)">高雄</div>
+                    <button id="toggleCitiesBtn" onclick="toggleMoreCities()" class="text-[10px] font-bold text-stone-400 px-3 hover:text-stone-600">更多縣市 ▾</button>
+                </div>
+                <div id="moreCitiesWrapper" class="hidden w-full max-w-xl bg-stone-100/50 p-4 rounded-3xl animate__animated animate__fadeIn">
+                    <div id="moreCitiesContainer" class="flex flex-wrap justify-center gap-2"></div>
+                </div>
+            </div>
+            <button onclick="openModal('addSpotModal')" class="mt-10 bg-stone-900 text-white px-10 py-5 rounded-full font-bold text-sm shadow-xl hover:scale-105 transition-transform">+ 加入私藏小店</button>
+        </div>
+        <div id="spotGrid" class="grid grid-cols-2 md:grid-cols-4 gap-5"></div>
+    </div>
+    <div id="plansView" class="view-section max-w-2xl mx-auto p-6 pt-20">
+        <div class="flex justify-between items-end mb-8">
+            <div><h1 class="handbook-title text-2xl font-bold">行程規劃</h1><p class="text-[10px] text-stone-400 uppercase tracking-widest mt-1">Travel Planning</p></div>
+            <button onclick="openPlanAddModal()" class="text-xs font-bold text-stone-900 border-b-2 border-stone-900 pb-1">+ 建立行程</button>
+        </div>
+        <div id="planList" class="space-y-6"></div>
+    </div>
+    <div id="recordsView" class="view-section max-w-2xl mx-auto p-6 pt-20">
+        <div class="flex justify-between items-end mb-8">
+            <div><h1 class="handbook-title text-2xl font-bold">旅行手札</h1><p class="text-[10px] text-stone-400 uppercase tracking-widest mt-1">Travel Journals</p></div>
+            <button onclick="openRecordAddModal()" class="text-xs font-bold text-orange-700 border-b-2 border-orange-700 pb-1">+ 寫下手札</button>
+        </div>
+        <div id="recordList" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
+    </div>
+    <div id="addSpotModal" class="modal" onclick="if(event.target===this) closeModal()">
+        <div class="modal-content p-8">
+            <div id="searchOverlay" class="search-loading-overlay hidden">
+                <div class="animate-spin rounded-full h-8 w-8 border-b-2 border-stone-900"></div>
+                <p class="text-[10px] mt-4 font-bold text-stone-400">AI 正在搜尋資訊...</p>
+            </div>
+            <h2 class="text-xl font-bold mb-6">新增地點</h2>
+            <div class="space-y-4">
+                <div class="flex gap-2">
+                    <input type="text" id="inputName" placeholder="店家或景點名稱" class="flex-1 p-4 bg-stone-50 rounded-2xl text-sm outline-none border border-stone-100">
+                    <button onclick="autoSearch()" id="searchBtn" class="px-5 bg-stone-100 text-stone-600 rounded-2xl font-bold text-[10px]">🔍 AI 查找</button>
+                </div>
+                <input type="text" id="inputAddress" placeholder="完整地址" class="w-full p-4 bg-stone-50 rounded-2xl text-sm outline-none border border-stone-100">
+                <textarea id="inputDesc" placeholder="有什麼推薦的嗎？" class="w-full p-4 bg-stone-50 rounded-2xl h-24 text-sm outline-none resize-none border border-stone-100"></textarea>
+                <button onclick="submitNewSpot()" class="w-full py-5 bg-stone-900 text-white rounded-2xl text-sm font-bold shadow-lg">確認加入</button>
+            </div>
+        </div>
+    </div>
+    <div id="detailModal" class="modal" onclick="if(event.target===this) closeModal()">
+        <div class="modal-content">
+            <input type="file" id="imageInput" class="hidden" accept="image/*" onchange="handleImageUpload(event)">
+            <div id="detailImg" class="h-64 bg-stone-100 bg-cover bg-center cursor-pointer relative group" onclick="triggerImageUpload()">
+                <div id="detailImgPlaceholder" class="absolute inset-0 flex flex-col items-center justify-center text-stone-300">
+                    <span class="text-4xl mb-2">📷</span><span class="text-[10px] font-bold">點擊上傳私藏照片</span>
+                </div>
+                <div class="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                    <span class="text-white text-xs font-bold bg-black/40 px-4 py-2 rounded-full">更換照片</span>
+                </div>
+            </div>
+            <div class="p-8">
+                <div class="flex justify-between items-start mb-4">
+                    <div><h2 id="detailName" class="text-2xl font-bold handbook-title"></h2><p class="text-[11px] text-stone-400 mt-1 flex items-center gap-2">📍 <span id="detailAddrText"></span></p></div>
+                    <a id="detailMapBtn" target="_blank" class="bg-stone-50 p-3 rounded-2xl hover:bg-stone-100">🗺️</a>
+                </div>
+                <div class="bg-stone-50 p-5 rounded-2xl mb-8 border border-stone-100">
+                    <h4 class="text-[10px] font-bold text-stone-300 uppercase mb-2 tracking-widest">備註資訊</h4>
+                    <p id="detailDesc" class="text-xs text-stone-500 leading-relaxed"></p>
+                </div>
+                <div class="flex flex-col gap-3">
+                    <div class="flex gap-3">
+                        <button id="detailVisitBtn" onclick="toggleVisited(window.state.currentViewSpotId); closeModal();" class="flex-1 py-4 bg-orange-600 text-white rounded-2xl text-xs font-bold transition-all">✓ 我去過了</button>
+                        <button onclick="closeModal()" class="flex-1 py-4 bg-stone-900 text-white rounded-2xl text-xs font-bold">關閉</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div id="addPlanModal" class="modal" onclick="if(event.target===this) closeModal()"><div class="modal-content p-8" id="planModalInner"></div></div>
+    <div id="recordModal" class="modal" onclick="if(event.target===this) closeModal()"><div class="modal-content p-8" id="recordModalInner"></div></div>
+</body>
+</html>
